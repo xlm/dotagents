@@ -6,5 +6,6 @@
     "name": "xlm"
   },
   "skills": "./agents/.agents/skills",
+  "hooks": "./.claude-plugin/hooks.json",
   "agents": []
 }
