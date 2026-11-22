@@ -1,5 +1,9 @@
+import contextlib
 import importlib.util
+import io
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -186,6 +190,87 @@ class ClaudeHookTests(unittest.TestCase):
         (self.root / 'AGENTS.md').write_text('')
         with self.assertRaises(SystemExit):
             checks.claude_hook(self.root, [self.response()])
+
+
+class ContextHookTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        (self.root / 'AGENTS.md').write_text('# Rules\n')
+        (self.root / '.cursor-plugin').mkdir()
+        (self.root / '.github/plugin').mkdir(parents=True)
+        self.manifest({'hooks': './.cursor-plugin/hooks.json'})
+        self.config('.cursor-plugin/hooks.json', {'command': 'print rules'})
+        self.config('.github/plugin/hooks.json', {'type': 'command', 'bash': 'print copilot'})
+
+    def manifest(self, manifest):
+        (self.root / '.cursor-plugin/plugin.json').write_text(json.dumps(manifest))
+
+    def config(self, path, hook):
+        (self.root / path).write_text(json.dumps({'version': 1, 'hooks': {'sessionStart': [hook]}}))
+
+    def reply(self, stdout, returncode=0):
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr='')
+
+    def run_check(self, result, check=None):
+        """Run a hook check with the hook command replaced by `result`."""
+        effect = result if isinstance(result, Exception) else None
+        with mock.patch.object(checks.subprocess, 'run', side_effect=effect,
+                               return_value=result) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            (check or (lambda: checks.cursor_hook(self.root, self.root)))()
+        return run
+
+    def test_cursor_hook_reads_only_cursor_root(self):
+        run = self.run_check(self.reply(json.dumps({'additional_context': 'Rules:\n\n# Rules\n'})))
+        self.assertEqual(run.call_args.args[0], ['bash', '-c', 'print rules'])
+        self.assertEqual(set(run.call_args.kwargs['env']), {'PATH', 'CURSOR_PLUGIN_ROOT'})
+        self.assertEqual(run.call_args.kwargs['env']['CURSOR_PLUGIN_ROOT'], str(self.root))
+
+    def test_copilot_hook_reads_bash_and_plugin_root(self):
+        run = self.run_check(
+            self.reply(json.dumps({'additionalContext': '# Rules\n'})),
+            lambda: checks.context_hook(self.root, self.root, 'Copilot CLI',
+                                        '.github/plugin/hooks.json', 'PLUGIN_ROOT',
+                                        'additionalContext'))
+        self.assertEqual(run.call_args.args[0], ['bash', '-c', 'print copilot'])
+        self.assertEqual(set(run.call_args.kwargs['env']), {'PATH', 'PLUGIN_ROOT'})
+
+    def test_cursor_manifest_must_name_its_hook(self):
+        good = self.reply(json.dumps({'additional_context': '# Rules\n'}))
+        for manifest in ({}, {'hooks': './hooks/hooks.json'},
+                         {'hooks': './.claude-plugin/hooks.json'}):
+            with self.subTest(manifest=manifest):
+                self.manifest(manifest)
+                with self.assertRaisesRegex(SystemExit, 'hooks field'):
+                    self.run_check(good)
+
+    def test_bad_hook_results_fail(self):
+        nested = {'hookSpecificOutput': {'hookEventName': 'SessionStart',
+                                         'additionalContext': '# Rules\n'}}
+        for result in (
+            self.reply('# Rules\n'),
+            self.reply(json.dumps({'additional_context': '# Rules\n'}), returncode=1),
+            self.reply(json.dumps(nested)),
+            self.reply(json.dumps({'additionalContext': '# Rules\n'})),
+            self.reply(json.dumps({'additional_context': '# Other rules\n'})),
+            self.reply(json.dumps({'additional_context': ['# Rules\n']})),
+            self.reply(json.dumps(['# Rules\n'])),
+            self.reply(''),
+        ):
+            with self.subTest(result=result), self.assertRaises(SystemExit):
+                self.run_check(result)
+
+    def test_empty_rules_fail(self):
+        (self.root / 'AGENTS.md').write_text('')
+        with self.assertRaises(SystemExit):
+            self.run_check(self.reply(json.dumps({'additional_context': ''})))
+
+    def test_execution_errors_fail(self):
+        for error in (OSError('no bash'), subprocess.TimeoutExpired('bash', 30)):
+            with self.subTest(error=error), self.assertRaisesRegex(SystemExit, 'Cursor hook: '):
+                self.run_check(error)
 
 
 if __name__ == '__main__':
