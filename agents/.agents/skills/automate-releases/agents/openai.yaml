@@ -1,0 +1,4 @@
+# Codex ignores SKILL.md's disable-model-invocation. This policy keeps
+# the skill explicit-only ($automate-releases).
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,98 @@
+name: Release
+run-name: ${{ github.event.workflow_run.display_title }}
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  tag:
+    name: Tag the release and prepare its notes
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          !startsWith(github.event.workflow_run.head_commit.message, 'release:') }}
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Check out the default branch with release tags
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install git-cliff for versioning and release notes
+        run: python3 -m pip install git-cliff==2.14.2
+      - name: Choose the release version and generate notes
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/release.py prepare
+      - name: Upload release notes for publishing
+        uses: actions/upload-artifact@v7
+        if: steps.release.outputs.version != ''
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          overwrite: true
+
+  # No artifacts: delete this job and its entry in publish.needs.
+  # Remove the release artifact download and the publish command's glob.
+  build:
+    name: Build release artifacts
+    needs: tag
+    if: needs.tag.outputs.version != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.tag.outputs.version }}
+
+  publish:
+    name: Publish the release
+    needs: [tag, build]
+    if: needs.tag.outputs.version != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the release script at the release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.tag.outputs.version }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-asset-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: python3 scripts/release.py publish "$VERSION" "$RUNNER_TEMP"/dist/*
+      - name: Summarize the release
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: printf 'Released %s\n' "$VERSION" >> "$GITHUB_STEP_SUMMARY"
